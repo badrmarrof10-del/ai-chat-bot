@@ -409,12 +409,29 @@ class Health(BaseHTTPRequestHandler):
         pass
 
 
+def self_ping_forever():
+    """نبض داخلي: بنبعت طلب على رابط الخدمة كل 10 دقايق عشان Render مايعتبرهايش ساكنة.
+    Render بيحدد الرابط في RENDER_EXTERNAL_URL. لو مش موجود (تشغيل محلي) مبنعملش حاجة."""
+    base = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not base:
+        return
+    url = base + "/healthz"
+    while True:
+        time.sleep(600)
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                print("[info] self-ping %s" % r.status, flush=True)
+        except Exception as e:
+            print("[warn] self-ping failed: %s" % e, flush=True)
+
+
 def main():
     if not BOT_TOKEN:
         print("[error] BOT_TOKEN مش موجود. ضيفه في Environment Variables.", flush=True)
     if not AI_API_KEY and AI_PROVIDER != "pollinations":
         print("[error] AI_API_KEY مش موجود. ضيفه في Environment Variables.", flush=True)
 
+    threading.Thread(target=self_ping_forever, daemon=True).start()
     if BOT_TOKEN:
         threading.Thread(target=poll_forever, daemon=True).start()
     else:
