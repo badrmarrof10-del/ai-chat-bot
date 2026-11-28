@@ -12,4 +12,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping the bot
-        run: curl -fsS -m 60 --retry 2 "REPLACE_WITH_APP_URL/healthz" || true
+        run: curl -fsS -m 60 --retry 2 "https://ai-chat-bot-p8lp.onrender.com/healthz" || true
