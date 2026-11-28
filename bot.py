@@ -9,12 +9,13 @@
 متغيرات البيئة:
   BOT_TOKEN       توكن البوت من BotFather (مطلوب)
   AI_API_KEY      مفتاح Gemini API (مطلوب)
-  AI_PROVIDER     gemini أو groq (افتراضي gemini)
+  AI_PROVIDER     gemini أو groq أو pollinations (افتراضي gemini)
   AI_MODEL        الموديل (افتراضي gemini-3.8-flash، أو openai/gpt-oss-120b مع groq)
   PORT            البورت اللي الاستضافة بتديه
   PER_USER_DAILY  أقصى رسايل لكل شخص في اليوم (افتراضي 40)
   GLOBAL_DAILY    أقصى رسايل للبوت كله في اليوم (افتراضي 300)
   MIN_GAP_SEC     أقل فرق بين رسالتين لنفس الشخص (افتراضي 3 ثواني)
+  GLOBAL_MIN_GAP_SEC  أقل فرق بين أي رسالتين للبوت كله (افتراضي 0؛ مع Pollinations حط 46)
 """
 
 import json
@@ -30,14 +31,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 AI_API_KEY = os.environ.get("AI_API_KEY", "").strip()
 AI_PROVIDER = os.environ.get("AI_PROVIDER", "gemini").strip().lower()
-AI_MODEL = os.environ.get("AI_MODEL", "").strip() or ("gemini-3.8-flash" if AI_PROVIDER == "gemini" else "openai/gpt-oss-120b")
-AI_BASE = os.environ.get("AI_BASE", "").strip().rstrip("/") or (
-    "https://generativelanguage.googleapis.com/v1beta" if AI_PROVIDER == "gemini" else "https://api.groq.com/openai/v1")
+AI_MODEL = os.environ.get("AI_MODEL", "").strip() or {
+    "gemini": "gemini-3.8-flash",
+    "groq": "openai/gpt-oss-120b",
+    "pollinations": "openai",
+}.get(AI_PROVIDER, "gemini-3.8-flash")
+_DEFAULT_BASE = {
+    "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "groq": "https://api.groq.com/openai/v1",
+    "pollinations": "https://text.pollinations.ai",
+}
+AI_BASE = os.environ.get("AI_BASE", "").strip().rstrip("/") or _DEFAULT_BASE.get(AI_PROVIDER, _DEFAULT_BASE["gemini"])
 TG_BASE = os.environ.get("TG_BASE", "https://api.telegram.org").rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
 PER_USER_DAILY = int(os.environ.get("PER_USER_DAILY", "40"))
 GLOBAL_DAILY = int(os.environ.get("GLOBAL_DAILY", "300"))
 MIN_GAP_SEC = float(os.environ.get("MIN_GAP_SEC", "3"))
+GLOBAL_MIN_GAP_SEC = float(os.environ.get("GLOBAL_MIN_GAP_SEC", "0"))
 MAX_INPUT = int(os.environ.get("MAX_INPUT", "1500"))
 HISTORY_TURNS = int(os.environ.get("HISTORY_TURNS", "6"))
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "2048"))
@@ -142,6 +152,15 @@ def ai_generate(chat_id, user_text):
         url = "%s/models/%s:generateContent" % (AI_BASE, AI_MODEL)
         headers = {"Content-Type": "application/json", "x-goog-api-key": AI_API_KEY}
         payload = body
+    elif AI_PROVIDER == "pollinations":  # مجاني من غير مفتاح (حدود لكل IP)
+        url = "%s/openai" % AI_BASE
+        headers = {"Content-Type": "application/json"}
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        for role, text in turns:
+            messages.append({"role": "assistant" if role == "model" else "user", "content": text})
+        messages.append({"role": "user", "content": user_text})
+        payload = {"model": AI_MODEL, "messages": messages, "temperature": 0.85,
+                   "max_tokens": min(MAX_OUTPUT_TOKENS, 1500)}
     else:  # أي مزود متوافق مع OpenAI (Groq وغيره)
         url = "%s/chat/completions" % AI_BASE
         headers = {"Content-Type": "application/json", "Authorization": "Bearer " + AI_API_KEY}
@@ -162,7 +181,7 @@ def ai_generate(chat_id, user_text):
             data = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace")[:300]
-        if e.code == 429:
+        if e.code in (429, 402):
             raise AIQuota(detail)
         raise AIError("HTTP %s: %s" % (e.code, detail))
     except Exception as e:
@@ -202,9 +221,14 @@ def check_limits(chat_id):
         rec = usage.get(chat_id) or {"day": day, "count": 0, "last": 0.0}
         if rec["day"] != day:
             rec = {"day": day, "count": 0, "last": 0.0}
-        total = usage.get("__total__") or {"day": day, "count": 0}
+        total = usage.get("__total__") or {"day": day, "count": 0, "last": 0.0}
         if total["day"] != day:
-            total = {"day": day, "count": 0}
+            total = {"day": day, "count": 0, "last": 0.0}
+        if GLOBAL_MIN_GAP_SEC > 0 and now - total.get("last", 0.0) < GLOBAL_MIN_GAP_SEC:
+            usage[chat_id] = rec
+            usage["__total__"] = total
+            wait = int(GLOBAL_MIN_GAP_SEC - (now - total.get("last", 0.0)) + 1)
+            return False, "البوت مشغول شوية 🙏 جرّب تاني بعد %d ثانية." % max(1, wait)
         if now - rec["last"] < MIN_GAP_SEC:
             usage[chat_id] = rec
             usage["__total__"] = total
@@ -220,6 +244,7 @@ def check_limits(chat_id):
         rec["count"] += 1
         rec["last"] = now
         total["count"] += 1
+        total["last"] = now
         usage[chat_id] = rec
         usage["__total__"] = total
     return True, None
@@ -387,7 +412,7 @@ class Health(BaseHTTPRequestHandler):
 def main():
     if not BOT_TOKEN:
         print("[error] BOT_TOKEN مش موجود. ضيفه في Environment Variables.", flush=True)
-    if not AI_API_KEY:
+    if not AI_API_KEY and AI_PROVIDER != "pollinations":
         print("[error] AI_API_KEY مش موجود. ضيفه في Environment Variables.", flush=True)
 
     if BOT_TOKEN:
