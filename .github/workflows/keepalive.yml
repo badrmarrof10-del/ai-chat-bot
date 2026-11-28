@@ -1,0 +1,15 @@
+name: keep-alive
+
+# ping كل 10 دقايق عشان خدمة Render المجانية ماتنامش (بتنام بعد 15 دقيقة سكون).
+# من 3 لـ23 UTC = من 5 الصبح لـ1 بالليل بتوقيت القاهرة، عشان نفضل جوّه حد الساعات المجانية.
+on:
+  schedule:
+    - cron: "*/10 3-22 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping the bot
+        run: curl -fsS -m 60 --retry 2 "REPLACE_WITH_APP_URL/healthz" || true
